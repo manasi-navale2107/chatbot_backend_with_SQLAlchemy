@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Qwen Chatbot</title>
+    <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+
+<div class="app">
+    <div class="sidebar">
+        <h2>Chats</h2>
+        <button onclick="newChat()">+ New Chat</button>
+        <div id="conversationList"></div>
+    </div>
+
+    <div class="chat-area">
+        <div class="chat-header">
+            <h2>Local Qwen Chatbot</h2>
+        </div>
+
+        <div id="chatBox" class="chat-box"></div>
+
+        <div class="input-area">
+            <input type="text" id="messageInput" placeholder="Type your message..." />
+            <button onclick="sendMessage()">Send</button>
+        </div>
+    </div>
+</div>
+
+<script src="/static/script.js"></script>
+</body>
+</html>
