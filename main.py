@@ -1,19 +1,26 @@
-from fastapi import FastAPI, HTTPException, Query
-from db import get_connection
-from schemas import MessageRequest
-from llm import call_llm
+from fastapi import FastAPI, HTTPException, Query, Depends, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
-from fastapi import Request
+
+from sqlalchemy.orm import Session
+from datetime import datetime
 import os
+
+from db import get_db, Base, engine
+from models import Conversation, Message
+from schemas import MessageRequest
+from llm import call_llm
+
+Base.metadata.create_all(bind=engine)
 
 app = FastAPI(title="Chatbot Backend Assignment")
 
 USER_ID = 1
 CONTEXT_WINDOW_SIZE = 5
 
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 app.add_middleware(
     CORSMiddleware,
@@ -23,16 +30,17 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-import os
-
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-
-app.mount("/static", StaticFiles(directory="static"), name="static")
-templates = Jinja2Templates(directory="templates")
+app.mount(
+    "/static",
+    StaticFiles(directory=os.path.join(BASE_DIR, "static")),
+    name="static"
+)
 
 templates = Jinja2Templates(
     directory=os.path.join(BASE_DIR, "templates")
 )
+
+
 @app.get("/", response_class=HTMLResponse)
 def chatbot_ui(request: Request):
     return templates.TemplateResponse(
@@ -40,203 +48,179 @@ def chatbot_ui(request: Request):
         name="index.html"
     )
 
+
 @app.post("/messages")
-def send_message(request: MessageRequest):
-    conn = get_connection()
-    cursor = conn.cursor(dictionary=True)
+def send_message(
+    request: MessageRequest,
+    db: Session = Depends(get_db)
+):
+    is_new_conversation = request.conversation_id is None
 
-    try:
-        is_new_conversation = request.conversation_id is None
+    if is_new_conversation:
+        title = request.content.strip()[:60]
 
-        if is_new_conversation:
-            title = request.content.strip()[:60]
+        conversation = Conversation(
+            user_id=USER_ID,
+            title=title,
+            created_at=datetime.utcnow(),
+            updated_at=datetime.utcnow()
+        )
 
-            cursor.execute("""
-                INSERT INTO conversations (user_id, title, created_at, updated_at)
-                VALUES (%s, %s, NOW(), NOW())
-            """, (USER_ID, title))
+        db.add(conversation)
+        db.commit()
+        db.refresh(conversation)
 
-            conversation_id = cursor.lastrowid
+    else:
+        conversation = db.query(Conversation).filter(
+            Conversation.id == request.conversation_id,
+            Conversation.user_id == USER_ID
+        ).first()
 
-        else:
-            conversation_id = request.conversation_id
+        if conversation is None:
+            raise HTTPException(status_code=404, detail="Conversation not found")
 
-            cursor.execute("""
-                SELECT id, title 
-                FROM conversations
-                WHERE id = %s AND user_id = %s
-            """, (conversation_id, USER_ID))
+        title = conversation.title
 
-            conversation = cursor.fetchone()
+    user_message = Message(
+        conversation_id=conversation.id,
+        role="user",
+        content=request.content,
+        created_at=datetime.utcnow()
+    )
 
-            if conversation is None:
-                raise HTTPException(status_code=404, detail="Conversation not found")
+    db.add(user_message)
+    db.commit()
+    db.refresh(user_message)
 
-            title = conversation["title"]
+    recent_messages = db.query(Message).filter(
+        Message.conversation_id == conversation.id
+    ).order_by(
+        Message.created_at.desc(),
+        Message.id.desc()
+    ).limit(CONTEXT_WINDOW_SIZE).all()
 
-        cursor.execute("""
-            INSERT INTO messages (conversation_id, role, content, created_at)
-            VALUES (%s, 'user', %s, NOW())
-        """, (conversation_id, request.content))
+    recent_messages.reverse()
 
-        user_message_id = cursor.lastrowid
-
-        cursor.execute("""
-            SELECT id, conversation_id, role, content, created_at
-            FROM messages
-            WHERE id = %s
-        """, (user_message_id,))
-
-        user_message = cursor.fetchone()
-
-        cursor.execute("""
-            SELECT role, content
-            FROM messages
-            WHERE conversation_id = %s
-            ORDER BY created_at DESC, id DESC
-            LIMIT %s
-        """, (conversation_id, CONTEXT_WINDOW_SIZE))
-
-        recent_messages = cursor.fetchall()
-        recent_messages.reverse()
-
-        prompt_messages = [
-            {
-                "role": "system",
-                "content": "You are a helpful chatbot assistant. Answer clearly and simply."
-            }
-        ]
-
-        for msg in recent_messages:
-            prompt_messages.append({
-                "role": msg["role"],
-                "content": msg["content"]
-            })
-
-        assistant_text = call_llm(prompt_messages)
-
-        cursor.execute("""
-            INSERT INTO messages (conversation_id, role, content, created_at)
-            VALUES (%s, 'assistant', %s, NOW())
-        """, (conversation_id, assistant_text))
-
-        assistant_message_id = cursor.lastrowid
-
-        cursor.execute("""
-            SELECT id, conversation_id, role, content, created_at
-            FROM messages
-            WHERE id = %s
-        """, (assistant_message_id,))
-
-        assistant_message = cursor.fetchone()
-
-        cursor.execute("""
-            UPDATE conversations
-            SET updated_at = NOW()
-            WHERE id = %s
-        """, (conversation_id,))
-
-        conn.commit()
-
-        response = {
-            "conversation_id": conversation_id,
-            "user_message": user_message,
-            "assistant_message": assistant_message
+    prompt_messages = [
+        {
+            "role": "system",
+            "content": "You are a helpful chatbot assistant. Answer clearly and simply."
         }
+    ]
 
-        if is_new_conversation:
-            response["title"] = title
+    for msg in recent_messages:
+        prompt_messages.append({
+            "role": msg.role,
+            "content": msg.content
+        })
 
-        return response
+    assistant_text = call_llm(prompt_messages)
 
-    except Exception as e:
-        conn.rollback()
-        raise e
+    assistant_message = Message(
+        conversation_id=conversation.id,
+        role="assistant",
+        content=assistant_text,
+        created_at=datetime.utcnow()
+    )
 
-    finally:
-        cursor.close()
-        conn.close()
+    db.add(assistant_message)
+
+    conversation.updated_at = datetime.utcnow()
+
+    db.commit()
+    db.refresh(assistant_message)
+
+    response = {
+        "conversation_id": conversation.id,
+        "user_message": {
+            "id": user_message.id,
+            "conversation_id": user_message.conversation_id,
+            "role": user_message.role,
+            "content": user_message.content,
+            "created_at": user_message.created_at
+        },
+        "assistant_message": {
+            "id": assistant_message.id,
+            "conversation_id": assistant_message.conversation_id,
+            "role": assistant_message.role,
+            "content": assistant_message.content,
+            "created_at": assistant_message.created_at
+        }
+    }
+
+    if is_new_conversation:
+        response["title"] = title
+
+    return response
 
 
 @app.get("/conversations")
 def get_conversations(
     page: int = Query(1, ge=1),
-    limit: int = Query(20, ge=1)
+    limit: int = Query(20, ge=1),
+    db: Session = Depends(get_db)
 ):
-    conn = get_connection()
-    cursor = conn.cursor(dictionary=True)
+    offset = (page - 1) * limit
 
-    try:
-        offset = (page - 1) * limit
+    conversations = db.query(Conversation).filter(
+        Conversation.user_id == USER_ID
+    ).order_by(
+        Conversation.updated_at.desc()
+    ).limit(limit).offset(offset).all()
 
-        cursor.execute("""
-            SELECT id, title, updated_at
-            FROM conversations
-            WHERE user_id = %s
-            ORDER BY updated_at DESC
-            LIMIT %s OFFSET %s
-        """, (USER_ID, limit, offset))
+    total_count = db.query(Conversation).filter(
+        Conversation.user_id == USER_ID
+    ).count()
 
-        conversations = cursor.fetchall()
-
-        cursor.execute("""
-            SELECT COUNT(*) AS total_count
-            FROM conversations
-            WHERE user_id = %s
-        """, (USER_ID,))
-
-        total_count = cursor.fetchone()["total_count"]
-
-        return {
-            "conversations": conversations,
-            "page": page,
-            "limit": limit,
-            "total_count": total_count
-        }
-
-    finally:
-        cursor.close()
-        conn.close()
+    return {
+        "conversations": [
+            {
+                "id": conv.id,
+                "title": conv.title,
+                "updated_at": conv.updated_at
+            }
+            for conv in conversations
+        ],
+        "page": page,
+        "limit": limit,
+        "total_count": total_count
+    }
 
 
 @app.get("/conversations/{conversation_id}/messages")
 def get_messages(
     conversation_id: int,
     page: int = Query(1, ge=1),
-    limit: int = Query(20, ge=1)
+    limit: int = Query(20, ge=1),
+    db: Session = Depends(get_db)
 ):
-    conn = get_connection()
-    cursor = conn.cursor(dictionary=True)
+    offset = (page - 1) * limit
 
-    try:
-        offset = (page - 1) * limit
+    messages = db.query(Message).filter(
+        Message.conversation_id == conversation_id
+    ).order_by(
+        Message.created_at.desc(),
+        Message.id.desc()
+    ).limit(limit).offset(offset).all()
 
-        cursor.execute("""
-            SELECT id, conversation_id, role, content, created_at
-            FROM messages
-            WHERE conversation_id = %s
-            ORDER BY created_at DESC, id DESC
-            LIMIT %s OFFSET %s
-        """, (conversation_id, limit, offset))
+    messages.reverse()
 
-        messages = cursor.fetchall()
-        messages.reverse()
+    total_count = db.query(Message).filter(
+        Message.conversation_id == conversation_id
+    ).count()
 
-        cursor.execute("""
-            SELECT COUNT(*) AS total_count
-            FROM messages
-            WHERE conversation_id = %s
-        """, (conversation_id,))
-
-        total_count = cursor.fetchone()["total_count"]
-
-        return {
-            "messages": messages,
-            "page": page,
-            "limit": limit,
-            "total_count": total_count
-        }
-
-    finally:
-        cursor.close()
-        conn.close()
+    return {
+        "messages": [
+            {
+                "id": msg.id,
+                "conversation_id": msg.conversation_id,
+                "role": msg.role,
+                "content": msg.content,
+                "created_at": msg.created_at
+            }
+            for msg in messages
+        ],
+        "page": page,
+        "limit": limit,
+        "total_count": total_count
+    }
