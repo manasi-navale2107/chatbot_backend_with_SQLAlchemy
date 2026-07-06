@@ -17,9 +17,6 @@ Base.metadata.create_all(bind=engine)
 
 app = FastAPI(title="Chatbot Backend Assignment")
 
-USER_ID = 1
-CONTEXT_WINDOW_SIZE = 5
-
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 app.add_middleware(
@@ -60,7 +57,7 @@ def send_message(
         title = request.content.strip()[:60]
 
         conversation = Conversation(
-            user_id=USER_ID,
+            user_id=1,
             title=title,
             created_at=datetime.utcnow(),
             updated_at=datetime.utcnow()
@@ -73,7 +70,7 @@ def send_message(
     else:
         conversation = db.query(Conversation).filter(
             Conversation.id == request.conversation_id,
-            Conversation.user_id == USER_ID
+            Conversation.user_id == 1
         ).first()
 
         if conversation is None:
@@ -97,7 +94,7 @@ def send_message(
     ).order_by(
         Message.created_at.desc(),
         Message.id.desc()
-    ).limit(CONTEXT_WINDOW_SIZE).all()
+    ).limit(5).all()
 
     recent_messages.reverse()
 
@@ -124,11 +121,11 @@ def send_message(
     )
 
     db.add(assistant_message)
-
     conversation.updated_at = datetime.utcnow()
 
     db.commit()
     db.refresh(assistant_message)
+    db.refresh(conversation)
 
     response = {
         "conversation_id": conversation.id,
@@ -163,13 +160,13 @@ def get_conversations(
     offset = (page - 1) * limit
 
     conversations = db.query(Conversation).filter(
-        Conversation.user_id == USER_ID
+        Conversation.user_id == 1
     ).order_by(
         Conversation.updated_at.desc()
     ).limit(limit).offset(offset).all()
 
     total_count = db.query(Conversation).filter(
-        Conversation.user_id == USER_ID
+        Conversation.user_id == 1
     ).count()
 
     return {

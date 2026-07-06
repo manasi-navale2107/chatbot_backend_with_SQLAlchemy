@@ -1,21 +1,30 @@
+import os
 import requests
+from dotenv import load_dotenv
 
-OLLAMA_URL = "http://localhost:11434/api/chat"
-MODEL_NAME = "qwen3:8b"   # change this to your local model name
+load_dotenv()
+
+OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434/api/chat")
+MODEL_NAME = os.getenv("OLLAMA_MODEL", "qwen3:8b")
 
 
-def call_llm(prompt_messages):
-    response = requests.post(
-        OLLAMA_URL,
-        json={
-            "model": MODEL_NAME,
-            "messages": prompt_messages,
-            "stream": False
-        }
-    )
+def call_llm(messages):
+    try:
+        response = requests.post(
+            OLLAMA_URL,
+            json={
+                "model": MODEL_NAME,
+                "messages": messages,
+                "stream": False
+            },
+            timeout=120
+        )
 
-    if response.status_code != 200:
-        raise Exception(f"Ollama error: {response.text}")
+        response.raise_for_status()
 
-    data = response.json()
-    return data["message"]["content"]
+        data = response.json()
+
+        return data["message"]["content"]
+
+    except requests.exceptions.RequestException as e:
+        raise Exception(f"Ollama connection error: {e}")
